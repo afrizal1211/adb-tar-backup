@@ -1,0 +1,534 @@
+#!/usr/bin/env bash
+# Streaming Android backup/restore over adb, tar, and optional compression.
+set -Eeuo pipefail
+
+PROGRAM=${0##*/}
+DEFAULT_COMPRESSION=gzip
+FORMAT_VERSION=1
+META_NAME=.adb-tar-backup.meta
+
+usage() {
+  cat <<'EOF'
+Usage:
+  adb-tar-backup backup [options] [-o] ARCHIVE
+  adb-tar-backup restore [options] ARCHIVE [DESTINATION]
+  adb-tar-backup check [options] ARCHIVE [DESTINATION]
+  adb-tar-backup list ARCHIVE
+  adb-tar-backup devices
+
+Stream files from an Android device directly into a tar archive, with no
+intermediate copy on the phone or PC. Restore streams the archive back to a
+device. Backup writes to a temporary file and renames it only on success, so a
+failed backup never leaves a partial archive at the requested path.
+
+Backup options:
+  -d, --device SERIAL       Select device (required when several are attached)
+  -s, --source PATH         Device path to back up (repeatable; default: /sdcard)
+      --exclude PATTERN     Exclude path or glob below a source (repeatable;
+                              quote it to stop PC shell expansion)
+  -c, --compression TYPE    none, gzip, xz, bzip2, or zstd (default: gzip)
+  -z, --compress            Alias for --compression gzip
+      --no-compress         Alias for --compression none
+      --adb PATH             adb executable (default: adb)
+      --no-verify           Skip reading and checking the archive after backup
+  -o, --output ARCHIVE      Output archive path (also accepted positionally)
+  -h, --help              Show this help
+
+Restore options:
+  -d, --device SERIAL       Select device (required when several are attached)
+  -f, --force              Overwrite existing files on the device
+      --adb PATH             adb executable (default: adb)
+  -h, --help              Show this help
+
+Check options:
+  -d, --device SERIAL       Select device (required when several are attached)
+  -v, --verbose            Print each entry
+      --adb PATH             adb executable (default: adb)
+  -h, --help              Show this help
+
+Check compares every file entry in ARCHIVE with the file at DESTINATION (default:
+same rule as restore) on the device. Entry passes if it exists on the device and
+its size matches the archive. Dirs are checked for existence. Exit 0 if all pass,
+1 if any entry fails.
+
+Reading options:
+  -h, --help              Show this help
+
+DESTINATION is created with mkdir -p if needed. It defaults to the parent
+directory of the backed-up source: a backup of /sdcard/DCIM/Camera restores
+to /sdcard/DCIM/Camera, and a backup of /sdcard restores to /sdcard. Pass
+DESTINATION explicitly when backing up sources with different parents or to
+put the data somewhere else. Archive entries are relative to the source's
+parent (for example "Camera/..." for /sdcard/DCIM/Camera).
+
+Compression is detected automatically when reading an archive. Archives carry
+a metadata file named .adb-tar-backup.meta.
+
+Exit status: 0 success, 1 error, 2 usage error.
+EOF
+}
+
+die() { printf '%s: %s\n' "$PROGRAM" "$*" >&2; exit 1; }
+usage_error() { printf '%s: %s\n' "$PROGRAM" "$*" >&2; printf 'Try %s --help\n' "$PROGRAM" >&2; exit 2; }
+info() { printf '%s\n' "$*" >&2; }
+TMP_ARCHIVE=
+META_DIR=
+cleanup_backup() {
+  [[ -z ${TMP_ARCHIVE:-} ]] || rm -f -- "$TMP_ARCHIVE"
+  [[ -z ${META_DIR:-} ]] || rm -rf -- "$META_DIR"
+}
+
+quote_shell() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+
+normalize_device_path() {
+  local p=$1
+  while [[ $p == *//* ]]; do p=${p//\/\//\/}; done
+  [[ $p == /* ]] || p=/$p
+  while [[ $p == */ && $p != / ]]; do p=${p%/}; done
+  printf '%s' "$p"
+}
+
+require_command() {
+  command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
+}
+
+select_device() {
+  local adb_cmd=$1 requested=$2
+  local -a cmd=("$adb_cmd")
+  [[ -z $requested ]] || cmd+=(-s "$requested")
+  cmd+=(get-state)
+  local state
+  if ! state=$("${cmd[@]}" 2>&1); then
+    if [[ -n $requested ]]; then
+      die "device '$requested' is not available: $state"
+    fi
+    die "no adb device available: $state"
+  fi
+  [[ $state == device ]] || die "device is not ready (state: $state)"
+}
+
+check_adb() {
+  local adb_cmd=$1
+  if [[ $adb_cmd == */* ]]; then
+    [[ -x $adb_cmd ]] || die "adb not executable: $adb_cmd"
+  else
+    command -v "$adb_cmd" >/dev/null 2>&1 || die "adb not found: $adb_cmd"
+  fi
+}
+
+compressor_for() {
+  case $1 in
+    none) COMPRESS_CMD=() ;;
+    gzip) COMPRESS_CMD=(gzip -1) ;;
+    xz) COMPRESS_CMD=(xz -3) ;;
+    bzip2) COMPRESS_CMD=(bzip2 -3) ;;
+    zstd) COMPRESS_CMD=(zstd -3 -q) ;;
+    *) die "unsupported compression: $1" ;;
+  esac
+}
+
+decompressor_for_archive() {
+  local magic
+  magic=$(od -An -tx1 -N6 "$1" | tr -d ' \n')
+  case $magic in
+    1f8b*) DECOMPRESS_CMD=(gzip -dc) ;;
+    fd377a585a00*) DECOMPRESS_CMD=(xz -dc) ;;
+    425a68*) DECOMPRESS_CMD=(bzip2 -dc) ;;
+    28b52ffd*) DECOMPRESS_CMD=(zstd -dc -q) ;;
+    '')
+      die "archive is empty: $1"
+      ;;
+    *)
+      DECOMPRESS_CMD=(cat)
+      ;;
+  esac
+}
+
+# Reads metadata from an archive into META_* variables without writing files.
+read_metadata() {
+  local archive=$1
+  decompressor_for_archive "$archive"
+  local meta
+  meta=$("${DECOMPRESS_CMD[@]}" "$archive" | tar -xOf - "$META_NAME" 2>/dev/null) || {
+    die "not a valid adb-tar-backup archive (missing metadata): $archive"
+  }
+  META_FORMAT=
+  META_CREATED=
+  META_SOURCES=()
+  local line key value
+  while IFS= read -r line; do
+    key=${line%%=*}
+    value=${line#*=}
+    case $key in
+      format) META_FORMAT=$value ;;
+      created) META_CREATED=$value ;;
+      source) META_SOURCES+=("$value") ;;
+    esac
+  done <<<"$meta"
+  [[ ${META_FORMAT:-} == "$FORMAT_VERSION" ]] || die "unsupported archive format: ${META_FORMAT:-missing}"
+  ((${#META_SOURCES[@]} > 0)) || die "archive metadata has no source paths"
+}
+
+check_archive_paths() {
+  local archive=$1 name
+  while IFS= read -r name; do
+    [[ -n $name ]] || continue
+    [[ $name != /* ]] || die "archive contains an absolute path: $name"
+    case "/$name/" in
+      */../*) die "archive contains a parent-directory entry: $name" ;;
+    esac
+  done < <("${DECOMPRESS_CMD[@]}" "$archive" | tar -tf - 2>/dev/null | grep -vx "$META_NAME" || true)
+}
+
+resolve_destination() {
+  local given=$1 dest
+  if [[ -z $given ]]; then
+    local common s
+    common=$(dirname -- "${META_SOURCES[0]}")
+    for s in "${META_SOURCES[@]}"; do
+      [[ $(dirname -- "$s") == "$common" ]] || die "sources have different parents; pass DESTINATION explicitly"
+    done
+    dest=$common
+  else
+    dest=$given
+  fi
+  normalize_device_path "$dest"
+}
+
+backup_cmd() {
+  local adb_cmd=adb serial= output= compression=$DEFAULT_COMPRESSION verify=1
+  local -a excludes=()
+  SOURCES=()
+  while (($#)); do
+    case $1 in
+      -d|--device) (($# >= 2)) || usage_error "$1 needs a value"; serial=$2; shift 2 ;;
+      -s|--source) (($# >= 2)) || usage_error "$1 needs a value"; SOURCES+=("$(normalize_device_path "$2")"); shift 2 ;;
+      --exclude) (($# >= 2)) || usage_error "$1 needs a value"; excludes+=("$2"); shift 2 ;;
+      -c|--compression) (($# >= 2)) || usage_error "$1 needs a value"; compression=$2; shift 2 ;;
+      -z|--compress) compression=gzip; shift ;;
+      --no-compress) compression=none; shift ;;
+      --adb) (($# >= 2)) || usage_error "$1 needs a value"; adb_cmd=$2; shift 2 ;;
+      --no-verify) verify=0; shift ;;
+      -o|--output) (($# >= 2)) || usage_error "$1 needs a value"; output=$2; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      --) shift; while (($#)); do [[ -z $output ]] || usage_error "unexpected argument: $1"; output=$1; shift; done ;;
+      -*) usage_error "unknown option: $1" ;;
+      *) [[ -z $output ]] || usage_error "unexpected argument: $1"; output=$1; shift ;;
+    esac
+  done
+  ((${#SOURCES[@]} > 0)) || SOURCES=(/sdcard)
+  [[ -n $output ]] || usage_error "backup needs an output archive path"
+  compression=${compression,,}
+  compressor_for "$compression"
+  if ((${#COMPRESS_CMD[@]} > 0)); then require_command "${COMPRESS_CMD[0]}"; fi
+  require_command tar
+  require_command od
+  check_adb "$adb_cmd"
+  select_device "$adb_cmd" "$serial"
+
+  local -a adb_cmdline=("$adb_cmd")
+  [[ -z $serial ]] || adb_cmdline+=(-s "$serial")
+
+  local s
+  for s in "${SOURCES[@]}"; do
+    [[ $s != / ]] || die "refusing to back up /; pass specific directories or files"
+    local test
+    if ! test=$("${adb_cmdline[@]}" shell "test -e $(quote_shell "$s") && echo yes || echo no" 2>&1); then
+      die "device shell failed: $test"
+    fi
+    [[ $test == *yes* ]] || die "path not found on device: $s"
+  done
+
+  local outdir outbase tmp meta_dir meta_tar
+  outdir=$(dirname -- "$output")
+  outbase=$(basename -- "$output")
+  mkdir -p -- "$outdir" || die "cannot create output directory: $outdir"
+  tmp="$outdir/.$outbase.partial.$$"
+  meta_dir=$(mktemp -d "${TMPDIR:-/tmp}/adb-tar-backup.XXXXXX")
+  meta_tar="$meta_dir/meta.tar"
+  TMP_ARCHIVE=$tmp
+  META_DIR=$meta_dir
+  trap cleanup_backup EXIT
+
+  # Build the device-side tar command. Each source is archived relative to its
+  # parent (so /sdcard/DCIM/Camera becomes "Camera/..."), which keeps entries
+  # relative and lets restore target a device destination safely.
+  local -a dev_tar_args=(tar -cf -)
+  local src parent base pat norm
+  for src in "${SOURCES[@]}"; do
+    parent=$(dirname -- "$src")
+    base=$(basename -- "$src")
+    dev_tar_args+=(-C "$parent")
+    for pat in "${excludes[@]}"; do
+      case $pat in
+        "$src"/*) norm="$base/${pat#"$src"/}" ;;
+        "$src") norm="$base" ;;
+        /*) norm="${pat#/}" ;;
+        *) norm="$base/$pat" ;;
+      esac
+      dev_tar_args+=(--exclude="$norm")
+    done
+    dev_tar_args+=("$base")
+  done
+  local cmdline=''
+  local arg
+  for arg in "${dev_tar_args[@]}"; do
+    cmdline+="$(quote_shell "$arg") "
+  done
+  info "Backing up ${SOURCES[*]} -> $output ($compression)"
+
+  # Metadata first, then the device stream, compressed as one tar stream.
+  {
+    printf 'format=%s\n' "$FORMAT_VERSION"
+    printf 'created=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    for s in "${SOURCES[@]}"; do printf 'source=%s\n' "$s"; done
+  } >"$meta_dir/$META_NAME"
+  tar -cf "$meta_tar" -C "$meta_dir" "$META_NAME" || die "could not create metadata"
+  local meta_size meta_bytes
+  meta_size=$(stat -c %s -- "$meta_dir/$META_NAME")
+  meta_bytes=$((512 + ((meta_size + 511) / 512) * 512))
+
+  # Emit the metadata member header+body (no end-of-archive zero blocks), then
+  # the device tar stream, so the result is one valid tar stream.
+  local -a status
+  set +e
+  if ((${#COMPRESS_CMD[@]} > 0)); then
+    (
+      head -c "$meta_bytes" -- "$meta_tar"
+      "${adb_cmdline[@]}" exec-out "$cmdline"
+    ) | "${COMPRESS_CMD[@]}" >"$tmp"
+    status=("${PIPESTATUS[@]}")
+  else
+    (
+      head -c "$meta_bytes" -- "$meta_tar"
+      "${adb_cmdline[@]}" exec-out "$cmdline"
+    ) >"$tmp"
+    status=("$?")
+  fi
+  set -e
+  if ((status[0] != 0)); then die "adb stream failed (exit ${status[0]})"; fi
+  local i
+  for ((i = 1; i < ${#status[@]}; i++)); do
+    ((status[i] == 0)) || die "compression failed (exit ${status[i]})"
+  done
+  [[ -s $tmp ]] || die "backup produced an empty archive"
+  mv -f -- "$tmp" "$output"
+  TMP_ARCHIVE=
+  rm -rf -- "$meta_dir"
+  META_DIR=
+  trap - EXIT
+  info "Backup written: $output ($(stat -c %s -- "$output") bytes)"
+
+  if ((verify)); then
+    decompressor_for_archive "$output"
+    require_command "${DECOMPRESS_CMD[0]}"
+    read_metadata "$output"
+    "${DECOMPRESS_CMD[@]}" "$output" | tar -tf - >/dev/null || die "backup failed verification: $output"
+    info "Verified archive: $output"
+  fi
+}
+
+restore_cmd() {
+  local adb_cmd=adb serial= force=0 archive= dest=
+  local -a extra=()
+  while (($#)); do
+    case $1 in
+      -d|--device) (($# >= 2)) || usage_error "$1 needs a value"; serial=$2; shift 2 ;;
+      -f|--force) force=1; shift ;;
+      --adb) (($# >= 2)) || usage_error "$1 needs a value"; adb_cmd=$2; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      --) shift; while (($#)); do extra+=("$1"); shift; done ;;
+      -*) usage_error "unknown option: $1" ;;
+      *) extra+=("$1"); shift ;;
+    esac
+  done
+  ((${#extra[@]} >= 1)) || usage_error "restore needs ARCHIVE"
+  archive=${extra[0]}
+  [[ ${#extra[@]} -lt 2 ]] || dest=$(normalize_device_path "${extra[1]}")
+  [[ -f $archive ]] || die "archive not found: $archive"
+  decompressor_for_archive "$archive"
+  require_command "${DECOMPRESS_CMD[0]}"
+  require_command tar
+  require_command od
+  check_adb "$adb_cmd"
+  select_device "$adb_cmd" "$serial"
+  read_metadata "$archive"
+
+  dest=$(resolve_destination "$dest")
+
+  local -a adb_cmdline=("$adb_cmd")
+  [[ -z $serial ]] || adb_cmdline+=(-s "$serial")
+
+  check_archive_paths "$archive"
+
+  local -a tar_opts=(--exclude="$META_NAME")
+  if [[ $force -eq 1 ]]; then
+    tar_opts+=(--overwrite --no-same-owner)
+  else
+    tar_opts+=(-k)
+  fi
+  local opts=''
+  local o
+  for o in "${tar_opts[@]}"; do opts+="$(quote_shell "$o") "; done
+  local cmdline="mkdir -p $(quote_shell "$dest") && tar -xf - ${opts}-C $(quote_shell "$dest")"
+
+  info "Restoring $archive -> $dest"
+  local -a status
+  set +e
+  "${DECOMPRESS_CMD[@]}" "$archive" \
+    | "${adb_cmdline[@]}" exec-in "$cmdline"
+  status=("${PIPESTATUS[@]}")
+  set -e
+  ((status[0] == 0)) || die "archive read failed (exit ${status[0]})"
+  ((status[1] == 0)) || die "device restore failed (exit ${status[1]})"
+  info "Restore complete: $archive -> $dest"
+}
+
+check_cmd() {
+  local adb_cmd=adb serial= verbose=0 archive= dest=
+  local -a extra=()
+  while (($#)); do
+    case $1 in
+      -d|--device) (($# >= 2)) || usage_error "$1 needs a value"; serial=$2; shift 2 ;;
+      -v|--verbose) verbose=1; shift ;;
+      --adb) (($# >= 2)) || usage_error "$1 needs a value"; adb_cmd=$2; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      --) shift; while (($#)); do extra+=("$1"); shift; done ;;
+      -*) usage_error "unknown option: $1" ;;
+      *) extra+=("$1"); shift ;;
+    esac
+  done
+  ((${#extra[@]} >= 1)) || usage_error "check needs ARCHIVE"
+  archive=${extra[0]}
+  [[ ${#extra[@]} -lt 2 ]] || dest=$(normalize_device_path "${extra[1]}")
+  [[ -f $archive ]] || die "archive not found: $archive"
+  decompressor_for_archive "$archive"
+  require_command "${DECOMPRESS_CMD[0]}"
+  require_command tar
+  require_command od
+  check_adb "$adb_cmd"
+  select_device "$adb_cmd" "$serial"
+  read_metadata "$archive"
+
+  dest=$(resolve_destination "$dest")
+  local -a adb_cmdline=("$adb_cmd")
+  [[ -z $serial ]] || adb_cmdline+=(-s "$serial")
+
+  # Parse the archive listing once: type (d/f), size, name per entry.
+  local entries
+  entries=$("${DECOMPRESS_CMD[@]}" "$archive" | tar -tvf - | awk '
+    $1 == "" || $6 == ".adb-tar-backup.meta" { next }
+    {
+      type = (substr($1, 1, 1) == "d") ? "d" : "f"
+      size = $3
+      name = $6
+      for (i = 7; i <= NF; i++) name = name " " $i
+      printf "%s\t%s\t%s\n", type, size, name
+    }') || die "could not read archive listing: $archive"
+
+  local total=0
+  local script
+  script=$(printf 'cd %s || exit 1\n' "$(quote_shell "$dest")")
+  script+=$'\n'
+  local type size name
+  while IFS=$'\t' read -r type size name; do
+    [[ -n $name ]] || continue
+    total=$((total + 1))
+    local qname
+    qname=$(quote_shell "$name")
+    if [[ $type == d ]]; then
+      script+="if [ -d $qname ]; then printf 'ok\\td\\t0\\t%s\\n' $qname; else printf 'fail\\td\\t0\\t%s\\n' $qname; fi
+"
+    else
+      script+="if [ -f $qname ] && [ \"\$(stat -c %s $qname 2>/dev/null)\" = '$size' ]; then printf 'ok\\tf\\t$size\\t%s\\n' $qname; else printf 'fail\\tf\\t$size\\t%s\\n' $qname; fi
+"
+    fi
+  done <<<"$entries"
+
+  local probe
+  if ! probe=$("${adb_cmdline[@]}" shell "test -d $(quote_shell "$dest") && echo yes || echo no" 2>&1); then
+    die "device shell failed: $probe"
+  fi
+  [[ $probe == *yes* ]] || die "destination directory does not exist on device: $dest"
+  local result
+  if ! result=$("${adb_cmdline[@]}" shell "$script" 2>&1); then
+    die "device check failed: $result"
+  fi
+  local passed=0 failed=0 line rest status name actual
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    status=${line%%$'\t'*}
+    rest=${line#*$'\t'}
+    type=${rest%%$'\t'*}
+    rest=${rest#*$'\t'}
+    expected=${rest%%$'\t'*}
+    name=${rest#*$'\t'}
+    if [[ $status == ok ]]; then
+      passed=$((passed + 1))
+      ((verbose)) && printf 'PASS %s %s\n' "$type" "$name"
+    else
+      failed=$((failed + 1))
+      actual=$("${adb_cmdline[@]}" shell "stat -c %s $(quote_shell "$dest/$name") 2>/dev/null || true" 2>/dev/null | tr -d '\r\n')
+      printf 'FAIL %s %s (archive size %s, device %s)\n' "$type" "$name" "$expected" "${actual:-missing}" >&2
+    fi
+  done <<<"$result"
+  if ((passed + failed != total)); then
+    die "device check returned $((passed + failed)) results for $total entries"
+  fi
+  printf 'Checked %s entries: %s passed, %s failed\n' "$total" "$passed" "$failed" >&2
+  ((failed == 0)) || exit 1
+}
+
+list_cmd() {
+  local archive=
+  while (($#)); do
+    case $1 in
+      -h|--help) usage; exit 0 ;;
+      --) shift; while (($#)); do [[ -z $archive ]] || usage_error "unexpected argument: $1"; archive=$1; shift; done ;;
+      -*) usage_error "unknown option: $1" ;;
+      *) [[ -z $archive ]] || usage_error "unexpected argument: $1"; archive=$1; shift ;;
+    esac
+  done
+  [[ -n $archive ]] || usage_error "list needs an archive path"
+  [[ -f $archive ]] || die "archive not found: $archive"
+  decompressor_for_archive "$archive"
+  require_command "${DECOMPRESS_CMD[0]}"
+  require_command tar
+  require_command od
+  read_metadata "$archive"
+  printf 'format=%s\n' "$META_FORMAT"
+  printf 'created=%s\n' "$META_CREATED"
+  local s
+  for s in "${META_SOURCES[@]}"; do printf 'source=%s\n' "$s"; done
+  "${DECOMPRESS_CMD[@]}" "$archive" | tar -tf - | grep -vx "$META_NAME" || true
+}
+
+devices_cmd() {
+  local adb_cmd=adb
+  while (($#)); do
+    case $1 in
+      --adb) (($# >= 2)) || usage_error "$1 needs a value"; adb_cmd=$2; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      *) usage_error "unexpected argument: $1" ;;
+    esac
+  done
+  check_adb "$adb_cmd"
+  "$adb_cmd" devices -l
+}
+
+main() {
+  (($# > 0)) || { usage >&2; exit 2; }
+  local cmd=$1
+  shift
+  case $cmd in
+    backup) backup_cmd "$@" ;;
+    restore) restore_cmd "$@" ;;
+    check) check_cmd "$@" ;;
+    list) list_cmd "$@" ;;
+    devices) devices_cmd "$@" ;;
+    -h|--help|help) usage ;;
+    *) usage_error "unknown command: $cmd" ;;
+  esac
+}
+
+main "$@"

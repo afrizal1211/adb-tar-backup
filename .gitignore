@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.tar
+*.tar.gz
+*.tar.xz
+*.tar.bz2
+*.tar.zst

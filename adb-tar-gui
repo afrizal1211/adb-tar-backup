@@ -1,0 +1,471 @@
+#!/usr/bin/env python3
+"""GUI front-end for adb-tar-backup (streaming adb + tar backup/restore)."""
+from __future__ import annotations
+
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+TOOL = Path(__file__).resolve().with_name("adb-tar-backup")
+
+
+def parse_devices(text: str) -> list[tuple[str, str]]:
+    """Parse `adb devices -l` output into (serial, state) pairs."""
+    devices: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("List of devices") or line.startswith("*"):
+            continue
+        parts = line.split()
+        if len(parts) >= 2:
+            devices.append((parts[0], parts[1]))
+    return devices
+
+
+def build_backup_args(tool, device, sources, excludes, compression, output, verify=True):
+    args = [str(tool), "backup"]
+    if device:
+        args += ["--device", device]
+    for source in sources:
+        args += ["--source", source]
+    for pattern in excludes:
+        args += ["--exclude", pattern]
+    args += ["--compression", compression]
+    if not verify:
+        args.append("--no-verify")
+    args += ["-o", str(output)]
+    return args
+
+
+def build_restore_args(tool, device, archive, destination="", force=False):
+    args = [str(tool), "restore"]
+    if device:
+        args += ["--device", device]
+    if force:
+        args.append("--force")
+    args.append(str(archive))
+    if destination:
+        args.append(destination)
+    return args
+
+
+def build_check_args(tool, device, archive, destination="", verbose=False):
+    args = [str(tool), "check"]
+    if device:
+        args += ["--device", device]
+    if verbose:
+        args.append("--verbose")
+    args.append(str(archive))
+    if destination:
+        args.append(destination)
+    return args
+
+
+class App(tk.Tk):
+    def __init__(self, tool: Path = TOOL):
+        super().__init__()
+        self.tool = Path(tool)
+        self.proc: subprocess.Popen | None = None
+        self.queue: queue.Queue = queue.Queue()
+        self.worker: threading.Thread | None = None
+        self.title("ADB Tar Backup")
+        self.minsize(820, 620)
+        self._build_style()
+        self._build_ui()
+        self.after(50, self._poll_output)
+        self.refresh_devices()
+
+    # ---------- UI construction ----------
+    def _build_style(self):
+        style = ttk.Style(self)
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+        style.configure("Title.TLabel", font=("TkDefaultFont", 13, "bold"))
+        style.configure("Status.TLabel", foreground="#555555")
+        style.configure("Big.TButton", padding=(14, 8))
+
+    def _build_ui(self):
+        outer = ttk.Frame(self, padding=10)
+        outer.pack(fill="both", expand=True)
+
+        header = ttk.Frame(outer)
+        header.pack(fill="x", pady=(0, 8))
+        ttk.Label(header, text="ADB Tar Backup", style="Title.TLabel").pack(side="left")
+
+        dev_frame = ttk.Frame(header)
+        dev_frame.pack(side="right")
+        ttk.Label(dev_frame, text="Device:").pack(side="left", padx=(0, 4))
+        self.device_var = tk.StringVar()
+        self.device_combo = ttk.Combobox(dev_frame, textvariable=self.device_var, width=26, state="readonly")
+        self.device_combo.pack(side="left")
+        self.refresh_btn = ttk.Button(dev_frame, text="Refresh", command=self.refresh_devices)
+        self.refresh_btn.pack(side="left", padx=(6, 0))
+
+        self.notebook = ttk.Notebook(outer)
+        self.notebook.pack(fill="both", expand=True)
+        self._build_backup_tab()
+        self._build_restore_tab()
+        self._build_check_tab()
+
+        log_frame = ttk.LabelFrame(outer, text="Log", padding=6)
+        log_frame.pack(fill="both", expand=True, pady=(8, 0))
+        self.log = tk.Text(log_frame, height=12, wrap="word", state="disabled",
+                           font=("TkFixedFont", 9))
+        log_scroll = ttk.Scrollbar(log_frame, command=self.log.yview)
+        self.log.configure(yscrollcommand=log_scroll.set)
+        self.log.pack(side="left", fill="both", expand=True)
+        log_scroll.pack(side="right", fill="y")
+
+        bottom = ttk.Frame(outer)
+        bottom.pack(fill="x", pady=(8, 0))
+        self.progress = ttk.Progressbar(bottom, mode="indeterminate", length=200)
+        self.progress.pack(side="left")
+        self.cancel_btn = ttk.Button(bottom, text="Cancel", command=self.cancel, state="disabled")
+        self.cancel_btn.pack(side="right")
+        self.status_var = tk.StringVar(value="Ready")
+        ttk.Label(bottom, textvariable=self.status_var, style="Status.TLabel").pack(side="left", padx=(10, 0))
+
+    def _build_backup_tab(self):
+        tab = ttk.Frame(self.notebook, padding=10)
+        self.notebook.add(tab, text="Backup")
+
+        # Sources
+        src_frame = ttk.LabelFrame(tab, text="Sources on device (default /sdcard)", padding=6)
+        src_frame.pack(fill="both", expand=True)
+        self.source_list = tk.Listbox(src_frame, height=4, selectmode="extended", exportselection=False)
+        self.source_list.pack(side="left", fill="both", expand=True)
+        src_scroll = ttk.Scrollbar(src_frame, command=self.source_list.yview)
+        self.source_list.configure(yscrollcommand=src_scroll.set)
+        src_scroll.pack(side="left", fill="y")
+        src_side = ttk.Frame(src_frame)
+        src_side.pack(side="left", padx=(6, 0))
+        ttk.Label(src_side, text="Device path:").pack(anchor="w")
+        self.source_entry = ttk.Entry(src_side, width=30)
+        self.source_entry.pack(anchor="w")
+        ttk.Button(src_side, text="Add", command=self.add_source).pack(fill="x", pady=2)
+        ttk.Button(src_side, text="Remove", command=lambda: self._remove_selected(self.source_list)).pack(fill="x")
+
+        # Excludes
+        exc_frame = ttk.LabelFrame(tab, text="Excludes (optional)", padding=6)
+        exc_frame.pack(fill="both", expand=True, pady=(8, 0))
+        self.exclude_list = tk.Listbox(exc_frame, height=3, selectmode="extended", exportselection=False)
+        self.exclude_list.pack(side="left", fill="both", expand=True)
+        exc_scroll = ttk.Scrollbar(exc_frame, command=self.exclude_list.yview)
+        self.exclude_list.configure(yscrollcommand=exc_scroll.set)
+        exc_scroll.pack(side="left", fill="y")
+        exc_side = ttk.Frame(exc_frame)
+        exc_side.pack(side="left", padx=(6, 0))
+        ttk.Label(exc_side, text="Path or glob:").pack(anchor="w")
+        self.exclude_entry = ttk.Entry(exc_side, width=30)
+        self.exclude_entry.pack(anchor="w")
+        ttk.Button(exc_side, text="Add", command=self.add_exclude).pack(fill="x", pady=2)
+        ttk.Button(exc_side, text="Remove", command=lambda: self._remove_selected(self.exclude_list)).pack(fill="x")
+
+        # Output + options
+        out_frame = ttk.Frame(tab)
+        out_frame.pack(fill="x", pady=(8, 0))
+        ttk.Label(out_frame, text="Archive:").grid(row=0, column=0, sticky="w")
+        self.output_var = tk.StringVar(value=str(Path("~/backups/android-backup.tar.gz").expanduser()))
+        self.output_entry = ttk.Entry(out_frame, textvariable=self.output_var)
+        self.output_entry.grid(row=0, column=1, sticky="ew", padx=6)
+        ttk.Button(out_frame, text="Browse...", command=self.browse_output).grid(row=0, column=2)
+        out_frame.columnconfigure(1, weight=1)
+
+        opt_frame = ttk.Frame(tab)
+        opt_frame.pack(fill="x", pady=(8, 0))
+        ttk.Label(opt_frame, text="Compression:").pack(side="left")
+        self.compression_var = tk.StringVar(value="gzip")
+        self.compression_combo = ttk.Combobox(opt_frame, textvariable=self.compression_var,
+                                               values=("gzip", "none", "xz", "bzip2", "zstd"),
+                                               width=8, state="readonly")
+        self.compression_combo.pack(side="left", padx=(4, 12))
+        self.verify_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt_frame, text="Verify archive after backup", variable=self.verify_var).pack(side="left")
+        self.backup_btn = ttk.Button(opt_frame, text="Start Backup", style="Big.TButton", command=self.start_backup)
+        self.backup_btn.pack(side="right")
+
+    def _build_restore_tab(self):
+        tab = ttk.Frame(self.notebook, padding=10)
+        self.notebook.add(tab, text="Restore")
+
+        form = ttk.Frame(tab)
+        form.pack(fill="x")
+        ttk.Label(form, text="Archive:").grid(row=0, column=0, sticky="w")
+        self.restore_archive_var = tk.StringVar()
+        ttk.Entry(form, textvariable=self.restore_archive_var).grid(row=0, column=1, sticky="ew", padx=6)
+        ttk.Button(form, text="Browse...", command=self.browse_restore_archive).grid(row=0, column=2)
+        ttk.Label(form, text="Destination on device:").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.restore_dest_var = tk.StringVar()
+        ttk.Entry(form, textvariable=self.restore_dest_var).grid(row=1, column=1, sticky="ew", padx=6, pady=(8, 0))
+        ttk.Label(form, text="(empty = source's parent)", style="Status.TLabel").grid(row=2, column=1, sticky="w", padx=6)
+        form.columnconfigure(1, weight=1)
+
+        opts = ttk.Frame(tab)
+        opts.pack(fill="x", pady=12)
+        self.force_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(opts, text="Overwrite existing files (--force)", variable=self.force_var).pack(side="left")
+        self.restore_btn = ttk.Button(opts, text="Start Restore", style="Big.TButton", command=self.start_restore)
+        self.restore_btn.pack(side="right")
+        ttk.Button(opts, text="List contents", command=self.list_restore_archive).pack(side="right", padx=(0, 8))
+
+    def _build_check_tab(self):
+        tab = ttk.Frame(self.notebook, padding=10)
+        self.notebook.add(tab, text="Check")
+        form = ttk.Frame(tab)
+        form.pack(fill="x")
+        ttk.Label(form, text="Archive:").grid(row=0, column=0, sticky="w")
+        self.check_archive_var = tk.StringVar()
+        ttk.Entry(form, textvariable=self.check_archive_var).grid(row=0, column=1, sticky="ew", padx=6)
+        ttk.Button(form, text="Browse...", command=self.browse_check_archive).grid(row=0, column=2)
+        ttk.Label(form, text="Destination on device:").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.check_dest_var = tk.StringVar()
+        ttk.Entry(form, textvariable=self.check_dest_var).grid(row=1, column=1, sticky="ew", padx=6, pady=(8, 0))
+        ttk.Label(form, text="(empty = source's parent)", style="Status.TLabel").grid(row=2, column=1, sticky="w", padx=6)
+        form.columnconfigure(1, weight=1)
+
+        opts = ttk.Frame(tab)
+        opts.pack(fill="x", pady=12)
+        self.check_verbose_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(opts, text="List every entry (--verbose)", variable=self.check_verbose_var).pack(side="left")
+        self.check_btn = ttk.Button(opts, text="Start Check", style="Big.TButton", command=self.start_check)
+        self.check_btn.pack(side="right")
+
+    # ---------- helpers ----------
+    def _remove_selected(self, widget: tk.Listbox):
+        for index in reversed(widget.curselection()):
+            widget.delete(index)
+
+    def add_source(self):
+        value = self.source_entry.get().strip()
+        if value:
+            self.source_list.insert("end", value)
+            self.source_entry.delete(0, "end")
+
+    def add_exclude(self):
+        value = self.exclude_entry.get().strip()
+        if value:
+            self.exclude_list.insert("end", value)
+            self.exclude_entry.delete(0, "end")
+
+    def browse_output(self):
+        path = filedialog.asksaveasfilename(
+            title="Save backup archive",
+            initialfile=Path(self.output_var.get()).name or "android-backup.tar.gz",
+            defaultextension=".tar.gz",
+            filetypes=[("Tar archives", "*.tar *.tar.gz *.tar.xz *.tar.bz2 *.tar.zst"), ("All files", "*")],
+        )
+        if path:
+            self.output_var.set(path)
+
+    def _browse_open(self, var: tk.StringVar):
+        path = filedialog.askopenfilename(
+            title="Choose backup archive",
+            filetypes=[("Tar archives", "*.tar *.tar.gz *.tar.xz *.tar.bz2 *.tar.zst"), ("All files", "*")],
+        )
+        if path:
+            var.set(path)
+
+    def browse_restore_archive(self):
+        self._browse_open(self.restore_archive_var)
+
+    def browse_check_archive(self):
+        self._browse_open(self.check_archive_var)
+
+    def append_log(self, text: str):
+        self.log.configure(state="normal")
+        self.log.insert("end", text)
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def _set_busy(self, busy: bool):
+        state = "disabled" if busy else "normal"
+        self.backup_btn.configure(state=state)
+        self.restore_btn.configure(state=state)
+        self.check_btn.configure(state=state)
+        self.cancel_btn.configure(state="normal" if busy else "disabled")
+        self.refresh_btn.configure(state=state)
+        if busy:
+            self.progress.start(12)
+        else:
+            self.progress.stop()
+
+    def _run(self, args: list[str], label: str):
+        if self.proc is not None:
+            return
+        if not self.tool.exists():
+            messagebox.showerror("Missing tool", f"adb-tar-backup not found at:\n{self.tool}")
+            return
+        self.append_log(f"$ {' '.join(args)}\n")
+        self.status_var.set(label + "...")
+        self._set_busy(True)
+        try:
+            self.proc = subprocess.Popen(
+                args,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+        except OSError as exc:
+            self.proc = None
+            self._set_busy(False)
+            self.status_var.set("Failed to start")
+            self.append_log(f"error: {exc}\n")
+            messagebox.showerror("Failed to start", str(exc))
+            return
+
+        def reader():
+            assert self.proc is not None
+            for line in self.proc.stdout:
+                self.queue.put(("line", line))
+            code = self.proc.wait()
+            self.queue.put(("label", label))
+            self.queue.put(("done", code))
+
+        self.worker = threading.Thread(target=reader, daemon=True)
+        self.worker.start()
+
+    def _poll_output(self):
+        try:
+            while True:
+                kind, value = self.queue.get_nowait()
+                if kind == "line":
+                    self.append_log(value)
+                elif kind == "done":
+                    self.proc = None
+                    self._set_busy(False)
+                    self.status_var.set(f"{self._last_label} finished (exit {value})" if value == 0
+                                        else f"{self._last_label} failed (exit {value})")
+                elif kind == "label":
+                    self._last_label = value
+        except queue.Empty:
+            pass
+        self.after(50, self._poll_output)
+
+    _last_label = "Job"
+
+    def cancel(self):
+        if self.proc is not None:
+            self.append_log("Cancelling...\n")
+            self.status_var.set("Cancelling...")
+            self.proc.terminate()
+            self.queue.put(("label", "Cancelled"))
+
+    def refresh_devices(self):
+        if not self.tool.exists():
+            self.status_var.set(f"adb-tar-backup not found: {self.tool}")
+            return
+        self.device_combo.configure(values=())
+        self.status_var.set("Checking devices...")
+        self.update_idletasks()
+        try:
+            result = subprocess.run([str(self.tool), "devices"], capture_output=True,
+                                     text=True, timeout=20)
+            text = result.stdout + result.stderr
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.append_log(f"{text if 'text' in locals() else ''}{exc}\n")
+            self.status_var.set("Device check failed")
+            return
+        devices = parse_devices(text)
+        ready = [serial for serial, state in devices if state == "device"]
+        self.device_combo.configure(values=ready)
+        if len(ready) == 1:
+            self.device_var.set(ready[0])
+        elif self.device_var.get() not in ready:
+            self.device_var.set("")
+        if ready:
+            self.status_var.set(f"Found {len(ready)} device(s)")
+        else:
+            states = ", ".join(f"{s} ({st})" for s, st in devices)
+            self.status_var.set("No ready device" + (f": {states}" if states else ""))
+
+    def _device(self) -> str:
+        return self.device_var.get().strip()
+
+    # ---------- actions ----------
+    def start_backup(self):
+        sources = [self.source_list.get(i) for i in range(self.source_list.size())]
+        excludes = [self.exclude_list.get(i) for i in range(self.exclude_list.size())]
+        output = self.output_var.get().strip()
+        if not output:
+            messagebox.showwarning("Missing archive", "Choose an output archive path.")
+            return
+        args = build_backup_args(
+            self.tool,
+            self._device(),
+            sources,
+            excludes,
+            self.compression_var.get(),
+            output,
+            verify=self.verify_var.get(),
+        )
+        self._run(args, "Backing up")
+
+    def start_restore(self):
+        archive = self.restore_archive_var.get().strip()
+        if not archive:
+            messagebox.showwarning("Missing archive", "Choose an archive to restore.")
+            return
+        if not Path(archive).is_file():
+            messagebox.showwarning("Archive not found", f"Archive does not exist:\n{archive}")
+            return
+        if not messagebox.askokcancel(
+            "Start restore",
+            f"Restore {archive}\nto device {self._device() or '(default)'}?",
+        ):
+            return
+        args = build_restore_args(self.tool, self._device(), archive,
+                                   self.restore_dest_var.get().strip(),
+                                   force=self.force_var.get())
+        self._run(args, "Restoring")
+
+    def start_check(self):
+        archive = self.check_archive_var.get().strip()
+        if not archive:
+            messagebox.showwarning("Missing archive", "Choose an archive to check.")
+            return
+        if not Path(archive).is_file():
+            messagebox.showwarning("Archive not found", f"Archive does not exist:\n{archive}")
+            return
+        args = build_check_args(self.tool, self._device(), archive,
+                                 self.check_dest_var.get().strip(),
+                                 verbose=self.check_verbose_var.get())
+        self._run(args, "Checking")
+
+    def list_restore_archive(self):
+        archive = self.restore_archive_var.get().strip()
+        if not archive or not Path(archive).is_file():
+            messagebox.showwarning("Archive not found", "Choose an existing archive first.")
+            return
+        self._run([str(self.tool), "list", archive], "Listing")
+
+
+def main() -> int:
+    if "--help" in sys.argv or "-h" in sys.argv:
+        print("Usage: adb-tar-gui [--tool PATH]\n\nGUI front-end for adb-tar-backup.")
+        return 0
+    tool = TOOL
+    if "--tool" in sys.argv:
+        index = sys.argv.index("--tool")
+        if index + 1 >= len(sys.argv):
+            print("--tool needs a path", file=sys.stderr)
+            return 2
+        tool = Path(sys.argv[index + 1]).resolve()
+    try:
+        app = App(tool)
+    except tk.TclError as exc:
+        print(f"cannot start GUI: {exc}", file=sys.stderr)
+        return 1
+    app.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
